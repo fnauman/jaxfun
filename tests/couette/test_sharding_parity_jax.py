@@ -105,8 +105,17 @@ def _assert_bit_identical(actual, expected, label):
 
 
 def _assert_diagnostics_match(replicated, sharded):
+    """Scalar diagnostics are global reductions (norms, energies, means).
+
+    Sharding changes the reduction order, so the last bit is runner dependent;
+    fields and state coefficients above stay bit-identical.
+    """
     for key, value in replicated.items():
-        _assert_bit_identical(sharded[key], value, key)
+        expected = np.asarray(jax.device_get(value))
+        actual = np.asarray(jax.device_get(sharded[key]))
+        np.testing.assert_allclose(
+            actual, expected, rtol=1e-12, atol=1e-15, err_msg=key
+        )
 
 
 def _assert_physical_fields_match(replicated, sharded):

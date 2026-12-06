@@ -6,6 +6,19 @@ from examples.taylor_couette_linear_jax import CircularCouette
 from examples.taylor_couette_mri_jax import TaylorCouetteMRIJax, mri_keplerian_optimum
 
 
+def _conjugate_invariant(w):
+    """Sort by (Re, |Im|) so the order inside a conjugate pair does not matter.
+
+    For m=0 the operator is real, so the spectrum is conjugate-symmetric, and
+    LAPACK may return either member of a pair first.  A top-n truncation can
+    also cut a pair in half, keeping either member depending on the machine.
+    """
+    w = np.asarray(w)
+    key = np.stack([np.round(w.real, 9), np.round(np.abs(w.imag), 9)])
+    order = np.lexsort(key[::-1])
+    return w.real[order], np.abs(w.imag)[order]
+
+
 def _keplerian_base():
     eta = 0.5
     return CircularCouette(1.0, 2.0, 1.0, eta**1.5)
@@ -65,5 +78,8 @@ def test_taylor_couette_mri_matches_recorded_golden_spectrum(magnetic_bc, expect
 
     w, _ = solver.eigs(m=0, kz=3.0, n_return=6)
 
-    assert np.allclose(w, expected, rtol=1e-11, atol=1e-11)
+    for got, want in zip(
+        _conjugate_invariant(w), _conjugate_invariant(expected), strict=True
+    ):
+        np.testing.assert_allclose(got, want, rtol=1e-11, atol=1e-11)
     assert solver.growth_rate(m=0, kz=3.0) == pytest.approx(expected[0].real, abs=1e-12)
