@@ -69,15 +69,27 @@ def _nested_complex(rows):
     return arr[..., 0] + 1j * arr[..., 1]
 
 
-def _assert_eigenvalue_multiset_close(got, expected, *, rtol, atol):
+def _assert_eigenvalue_multiset_close(
+    got, expected, *, rtol, atol, conjugate_symmetric=False
+):
     """Compare spectra without assigning significance to conjugate ordering.
 
     LAPACK may perturb the nominally identical real parts of a conjugate pair
     in opposite directions, so a raw lexicographic ordering is not stable
     across the independent jaxfun and Shenfun solves.
+
+    With ``conjugate_symmetric=True`` (spectra of real operators, e.g. the
+    axisymmetric ``m=0`` problems) each eigenvalue is compared as
+    ``(Re, |Im|)``.  A truncated leading-``n`` list can cut through a
+    conjugate pair, and which partner each solver keeps is then decided by
+    rounding; for a conjugate-symmetric spectrum both partners are the same
+    physical mode.
     """
     got = np.asarray(got, dtype=complex)
     expected = np.asarray(expected, dtype=complex)
+    if conjugate_symmetric:
+        got = got.real + 1j * np.abs(got.imag)
+        expected = expected.real + 1j * np.abs(expected.imag)
     assert got.shape == expected.shape
     got_index, expected_index = linear_sum_assignment(
         np.abs(got[:, None] - expected[None, :])
@@ -841,7 +853,11 @@ def test_tc_linear_matches_live_shenfun_eigenvalues_and_nonmodal():
 
     w, _ = solver.eigs(m=0, kz=3.0, n_return=6)
     _assert_eigenvalue_multiset_close(
-        w, tc_linear_eigenvalues(), rtol=1.0e-11, atol=1.0e-11
+        w,
+        tc_linear_eigenvalues(),
+        rtol=1.0e-11,
+        atol=1.0e-11,
+        conjugate_symmetric=True,  # m=0: real operator
     )
 
     rows = solver.nonmodal_growth(m=0, kz=3.0, times=[0.0, 0.5], n_modes=12)
@@ -938,6 +954,7 @@ def test_tc_mri_matches_live_shenfun_eigenvalues_and_nonmodal(magnetic_bc):
         tc_mri_eigenvalues(magnetic_bc=magnetic_bc),
         rtol=1.0e-11,
         atol=1.0e-11,
+        conjugate_symmetric=True,  # m=0: real operator
     )
 
     solver_small = TaylorCouetteMRIJax(

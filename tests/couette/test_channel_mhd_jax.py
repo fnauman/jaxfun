@@ -118,6 +118,30 @@ def test_finite_amplitude_mhd_stays_solenoidal(time_integrator) -> None:
     assert float(diag["Emag"]) > 0.0
 
 
+def test_default_seed_is_solenoidal_before_first_step() -> None:
+    solver = ChannelMHDJax(
+        N=(17, 16, 16), Re=2000.0, perturbation_amplitude=0.05, magnetic_amplitude=0.01
+    )
+    state = solver.initial_state()
+    diag = solver.diagnostics(state)
+    assert float(diag["Epert"]) > 0.0
+    assert float(diag["divL2"]) < 1e-13
+    assert float(diag["divB_L2"]) < 1e-13
+
+
+def test_mean_pressure_gradient_balances_viscous_term() -> None:
+    """dP/dy = nu U_b'' = -2 nu U_c with nu = U_c / Re (also for U_c != 1)."""
+    solver = ChannelMHDJax(
+        N=(9, 4, 4),
+        Re=1000.0,
+        U_center=2.0,
+        perturbation_amplitude=0.0,
+        magnetic_amplitude=0.0,
+    )
+    assert solver.nu == pytest.approx(2.0e-3)
+    assert solver.mean_pressure_gradient == pytest.approx(-2.0 * solver.nu * 2.0)
+
+
 def test_wall_normal_field_is_rejected() -> None:
     with pytest.raises(ValueError, match="Hartmann"):
         ChannelMHDJax(N=(9, 4, 4), background_b=(0.1, 0.0, 0.0))

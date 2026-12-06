@@ -50,6 +50,7 @@ import numpy as np
 from jax import Array
 
 import jaxfun  # noqa: F401  (applies the package float64 default)
+from jaxfun.integrators.cnab2 import variable_ab2_extrapolate
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
@@ -109,7 +110,9 @@ class RadialOperators:
     ``s`` (``+1`` even, ``-1`` odd); ``Dp[s]`` is the derivative of the interior
     (pressure) interpolant; ``Iq[s]`` interpolates to Gauss-Legendre points on
     ``(0, 1)`` with weights ``wq`` such that ``sum(wq * f(rq))`` is
-    ``int_0^1 f(r) r dr``.
+    ``int_0^1 f(r) r dr``.  ``Pint`` maps an odd field at the ``Nr`` velocity
+    nodes to its antiderivative ``int_0^r f ds`` at the ``Nr - 1`` pressure
+    nodes (exact for the interpolant).
     """
 
     r: np.ndarray
@@ -119,6 +122,7 @@ class RadialOperators:
     Iq: dict[int, np.ndarray]
     rq: np.ndarray
     wq: np.ndarray
+    Pint: np.ndarray
 
     @classmethod
     def build(cls, nr: int) -> RadialOperators:
@@ -157,7 +161,14 @@ class RadialOperators:
         wq = 0.5 * gw * rq
         If = _lagrange_interpolation(x, rq)
         Iq = {s: (If[:, pos] + s * If[:, mirror])[:, order] for s in (1, -1)}
-        return cls(r=x[pos][order], D1=D1, D2=D2f, Dp=Dp, Iq=Iq, rq=rq, wq=wq)
+
+        # Antiderivative from the axis of an odd interpolant, at pressure nodes.
+        r = x[pos][order]
+        Pint = np.zeros((nr - 1, nr))
+        for i, ri in enumerate(r[:-1]):
+            Ii = _lagrange_interpolation(x, 0.5 * ri * (gx + 1.0))
+            Pint[i] = 0.5 * ri * gw @ (Ii[:, pos] - Ii[:, mirror])[:, order]
+        return cls(r=r, D1=D1, D2=D2f, Dp=Dp, Iq=Iq, rq=rq, wq=wq, Pint=Pint)
 
 
 def scalar_parity(m: int) -> int:
@@ -178,17 +189,19 @@ class PipeState:
 
     ``u`` has shape ``(3, Ntheta, Nz, Nr)`` holding ``(u_r, u_theta, u_z)``
     Fourier coefficients (``norm="forward"``) at the radial nodes; ``p`` has
-    shape ``(Ntheta, Nz, Nr - 1)``; ``N_prev`` is the previous nonlinear term
-    and ``step`` the step counter (``0`` selects the Euler bootstrap).
+    shape ``(Ntheta, Nz, Nr - 1)``; ``N_prev`` is the previous nonlinear term,
+    ``step`` the step counter (``0`` selects the Euler bootstrap) and
+    ``dt_prev`` the size of the previous step (variable-step AB2 weights).
     """
 
     u: Array
     p: Array
     N_prev: Array
     step: Array
+    dt_prev: Array
 
     def tree_flatten(self):
-        return (self.u, self.p, self.N_prev, self.step), None
+        return (self.u, self.p, self.N_prev, self.step, self.dt_prev), None
 
     @classmethod
     def tree_unflatten(cls, _aux, children):
@@ -249,6 +262,7 @@ class PipeFlow3DJax:
         self._D2 = {s: jnp.asarray(self.rad.D2[s]) for s in (1, -1)}
         self._Iq = {s: jnp.asarray(self.rad.Iq[s]) for s in (1, -1)}
         self._wq = jnp.asarray(self.rad.wq)
+        self._Pint = jnp.asarray(self.rad.Pint)
         self._r = jnp.asarray(self.r)
         self._im = jnp.asarray(1j * self.m)[:, None, None]
         self._ik = jnp.asarray(1j * self.k)[None, :, None]
@@ -406,15 +420,29 @@ class PipeFlow3DJax:
     # ------------------------------------------------------------ stepping
     def _step(self, state: PipeState) -> PipeState:
         Nn = self.nonlinear(state.u)
-        first = state.step == 0
-        Nab = jnp.where(first, Nn, 1.5 * Nn - 0.5 * state.N_prev)
+        # AB2 with variable-step weights (1 + r/2, -r/2), r = dt / dt_prev, so
+        # set_dt() keeps second order; Euler on the bootstrap step.
+        Nab = variable_ab2_extrapolate(
+            Nn, state.N_prev, state.step > 0, self.dt, state.dt_prev
+        )
         uflat = self._to_flat(state.u)
         Lu = jnp.einsum("abij,abj->abi", self.L_modes, uflat)
         rhs = (uflat / self.dt + 0.5 * Lu + self._to_flat(Nab)) * self._rhs_mask
         vel, p = self._solve_modes(self.cn_lu, rhs)
+        # The (0, 0) block pins u_r = 0 and drops pressure; recover the mean
+        # radial pressure from radial momentum, dp00/dr = N_r00 (u_r00 == 0 and
+        # the m = 0 viscous r-row only acts on u_r), with gauge p00(r=0) = 0.
+        p = p.at[0, 0].set(self._Pint @ Nab[0, 0, 0])
+        p = p * self.mask[:, :, None]
         u_new = self._from_flat(vel) * self.mask[None, :, :, None]
         u_new = self.hermitian_project(u_new)
-        return PipeState(u=u_new, p=p, N_prev=Nn, step=state.step + 1)
+        return PipeState(
+            u=u_new,
+            p=p,
+            N_prev=Nn,
+            step=state.step + 1,
+            dt_prev=jnp.asarray(self.dt, dtype=state.dt_prev.dtype),
+        )
 
     def step(self, state: PipeState) -> PipeState:
         return self._step_jit(state)
@@ -430,18 +458,38 @@ class PipeFlow3DJax:
 
     # ---------------------------------------------------------- initialise
     def project(self, uhat: Array) -> PipeState:
-        """Project a velocity onto discretely solenoidal fields with ``u(1)=0``."""
+        """Project a velocity onto discretely solenoidal fields with ``u(1)=0``.
+
+        Content outside the dealiasing cutoff is removed (it is not evolved).
+        The projection's Lagrange multiplier is not a dynamical pressure, so the
+        returned state carries ``p = 0`` until the first step.
+        """
         rhs = self._to_flat(uhat * self.mask[None, :, :, None]) * self._rhs_mask
         vel, p = self._solve_modes(self.proj_lu, rhs)
         u = self.hermitian_project(self._from_flat(vel) * self.mask[None, :, :, None])
         return self.state_from_spectral(u)
 
     def state_from_spectral(self, uhat: Array) -> PipeState:
+        """Wrap spectral velocity in a fresh state (no history).
+
+        Raises ``ValueError`` if ``uhat`` holds content outside the dealiasing
+        cutoff, which the first step would otherwise delete silently.  Use
+        :meth:`project` to truncate and project an arbitrary field instead.
+        """
+        if not isinstance(uhat, jax.core.Tracer):
+            outside = np.asarray(uhat) * ~np.asarray(self.mask)[None, :, :, None]
+            if np.any(outside != 0):
+                raise ValueError(
+                    "velocity has content outside the dealiasing cutoff that the "
+                    "DNS does not evolve; increase Ntheta/Nz, use dealias=False, "
+                    "or pass it through project()"
+                )
         return PipeState(
             u=uhat,
             p=jnp.zeros((self.Ntheta, self.Nz, self.Nr - 1), dtype=uhat.dtype),
             N_prev=jnp.zeros_like(uhat),
             step=jnp.asarray(0, dtype=jnp.int32),
+            dt_prev=jnp.asarray(self.dt),
         )
 
     def mesh(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -523,7 +571,7 @@ class PipeFlow3DJax:
         return {
             "Epert": self.kinetic_energy(state),
             "E_nonaxisymmetric": self.kinetic_energy(
-                PipeState(nonaxi, state.p, state.N_prev, state.step)
+                PipeState(nonaxi, state.p, state.N_prev, state.step, state.dt_prev)
             ),
             "U_bulk": bulk,
             "wall_shear": wall_shear,
@@ -581,10 +629,33 @@ class PipeFlow3DJax:
     def state_from_mode(
         self, m_index: int, k_index: int, mode: np.ndarray, amplitude: float
     ) -> PipeState:
-        """Real-field state: ``mode`` at Fourier indices ``(m, k)`` plus conjugate."""
+        """Real-field state: ``mode`` at Fourier indices ``(m, k)`` plus conjugate.
+
+        The mode must be one the dealiased DNS evolves; eigenvalues of other
+        modes remain available through :meth:`linear_eigenmodes`.
+        """
+        i_match = np.flatnonzero(self.m == m_index)
+        j_match = np.flatnonzero(self.k_index == k_index)
+        if i_match.size == 0 or j_match.size == 0:
+            raise ValueError(
+                f"mode (m={m_index}, k_index={k_index}) is not on the "
+                f"Ntheta={self.Ntheta}, Nz={self.Nz} Fourier grid"
+            )
+        i, j = int(i_match[0]), int(j_match[0])
+        if not bool(self.mask[i, j]):
+            rule = "2/3-rule" if self.dealias else "Nyquist"
+            raise ValueError(
+                f"mode (m={m_index}, k_index={k_index}) lies outside the {rule} "
+                "cutoff and would be removed by the first step; increase "
+                "Ntheta/Nz or construct the solver with dealias=False"
+            )
         uhat = np.zeros((3, self.Ntheta, self.Nz, self.Nr), dtype=complex)
-        i = int(np.flatnonzero(self.m == m_index)[0])
-        j = int(np.flatnonzero(self.k_index == k_index)[0])
+        mode = np.asarray(mode, dtype=complex)
+        if self._neg_m[i] == i and self._neg_k[j] == j:
+            # Self-conjugate (e.g. (0, 0)): the real field keeps only 2 Re(mode),
+            # so fix the eigenvector's arbitrary phase to make it real.
+            peak = mode.flat[np.argmax(np.abs(mode))]
+            mode = mode * (np.abs(peak) / peak)
         scale = amplitude / np.max(np.abs(mode))
         uhat[:, i, j] += scale * mode
         uhat[:, self._neg_m[i], self._neg_k[j]] += np.conj(scale * mode)

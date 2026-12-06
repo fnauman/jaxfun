@@ -6,7 +6,7 @@ formulation about the laminar Poiseuille profile
 
     U_b(x) = U_c (1 - x^2) e_y,   x in [-1, 1],
 
-driven by the constant mean pressure gradient ``dP/dy = -2 U_c / Re`` that
+driven by the constant mean pressure gradient ``dP/dy = -2 nu U_c = -2 U_c^2 / Re`` that
 balances viscosity (constant-pressure-gradient formulation: the fluctuation
 equations carry no extra forcing).  The magnetic unknown is the fluctuation
 vector potential ``A`` with ``B = B0 + curl(A)``, so ``div B = 0`` is an
@@ -102,7 +102,8 @@ class ChannelMHDJax(PlaneCouetteMHDJax):
         self.Ubp = self.U_center * (1.0 - self.Xp[0] ** 2)
         self.dUb_dx = -2.0 * self.U_center * self.X[0]
         self.dUb_dx_p = -2.0 * self.U_center * self.Xp[0]
-        self.mean_pressure_gradient = -2.0 * self.U_center / self.Re
+        # nu U_b'' with nu = U_c / Re (h = 1).
+        self.mean_pressure_gradient = -2.0 * self.U_center**2 / self.Re
 
     # ------------------------------------------------------------------ base flow
     def _add_base_convection(
@@ -119,6 +120,23 @@ class ChannelMHDJax(PlaneCouetteMHDJax):
             (up[0], up[1] + self.Ubp, up[2]),
             (omega[0], omega[1], omega[2] + self.dUb_dx_p),
         )
+
+    def initial_state(self) -> MHDState:
+        """Plane-Couette seed made solenoidal before the first step.
+
+        The inherited seed samples all three velocity components independently,
+        so it is not divergence-free.  The KMM unknowns are the wall-normal
+        velocity, the wall-normal vorticity and the mean modes; rebuild the
+        transverse velocity from them so the very first nonlinear evaluation
+        already sees a solenoidal field.
+        """
+        state = super().initial_state()
+        flow = state.flow
+        u = self._reconstruct_velocity(
+            flow.u[0], flow.g, flow.u[1][:, 0, 0], flow.u[2][:, 0, 0]
+        )
+        flow = self._ensure_flow_history(KMMState(u=u, g=flow.g))
+        return self._new_mhd_state(flow, state.A)
 
     # ------------------------------------------------------------------ MHD terms
     def _total_B_physical(self, B: Velocity, padded: bool = False) -> Velocity:

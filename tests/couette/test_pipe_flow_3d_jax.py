@@ -114,3 +114,79 @@ def test_rollout_is_differentiable() -> None:
     eps = 1e-6
     fd = (float(loss(1.0 + eps)) - float(loss(1.0 - eps))) / (2 * eps)
     np.testing.assert_allclose(grad, fd, rtol=1e-6)
+
+
+def test_mean_radial_pressure_balances_swirl() -> None:
+    """Mean (0, 0) pressure is recovered from radial momentum, not zeroed.
+
+    For a pure no-slip swirl u_theta = a r (1 - r^2) the first CNAB2 step uses
+    N_r = u_theta^2 / r, so dp00/dr = a^2 r (1 - r^2)^2 and, with the gauge
+    p00(0) = 0, p00 = a^2 (1 - (1 - r^2)^3) / 6 exactly.
+    """
+    solver = PipeFlow3DJax(Nr=16, Ntheta=8, Nz=8, Re=1000.0, dt=0.01)
+    a = 0.3
+    r = solver.r
+    uhat = np.zeros((3, solver.Ntheta, solver.Nz, solver.Nr), dtype=complex)
+    uhat[1, 0, 0] = a * r * (1.0 - r**2)
+    out = solver.step(solver.state_from_spectral(jnp.asarray(uhat)))
+    ri = r[:-1]
+    expected = a**2 * (1.0 - (1.0 - ri**2) ** 3) / 6.0
+    np.testing.assert_allclose(np.asarray(out.p[0, 0]).real, expected, atol=1e-14)
+    assert float(np.max(np.abs(np.asarray(out.p[0, 0]).imag))) < 1e-15
+
+
+def test_state_from_mode_rejects_modes_outside_dealiasing_cutoff() -> None:
+    solver = PipeFlow3DJax(Nr=12, Ntheta=16, Nz=8, Re=1000.0)
+    _, modes = solver.linear_eigenmodes(6, 1.0)
+    with pytest.raises(ValueError, match="cutoff"):
+        solver.state_from_mode(6, 1, modes[0], 1e-6)
+    with pytest.raises(ValueError, match="not on the"):
+        solver.state_from_mode(40, 1, modes[0], 1e-6)
+    # Retained modes are still accepted.
+    _, modes = solver.linear_eigenmodes(5, 1.0)
+    state = solver.state_from_mode(5, 1, modes[0], 1e-6)
+    assert float(solver.kinetic_energy(state)) > 0.0
+
+
+def test_content_outside_cutoff_is_rejected_and_masked_pressure_is_zero() -> None:
+    solver = PipeFlow3DJax(Nr=12, Ntheta=16, Nz=8, Re=1000.0)
+    uhat = np.zeros((3, solver.Ntheta, solver.Nz, solver.Nr), dtype=complex)
+    i = int(np.flatnonzero(solver.m == 6)[0])
+    uhat[2, i, 1] = 1e-3
+    with pytest.raises(ValueError, match="outside the dealiasing cutoff"):
+        solver.state_from_spectral(jnp.asarray(uhat))
+    out = solver.step(solver.initial_state(0.1))
+    masked = ~np.asarray(solver.mask)
+    assert float(np.max(np.abs(np.asarray(out.p)[masked]))) == 0.0
+    assert float(np.max(np.abs(np.asarray(out.u)[:, masked]))) == 0.0
+
+
+def test_variable_time_step_stays_second_order() -> None:
+    """Alternating dt = h, h/2 (two solvers sharing state) keeps CNAB2 order."""
+    kw = dict(Nr=10, Ntheta=6, Nz=6, Re=300.0)
+    horizon = 0.6
+    ref_solver = PipeFlow3DJax(dt=horizon / 960, **kw)
+    state0 = ref_solver.initial_state(0.5)
+    reference = ref_solver.solve(state0, 960).u
+
+    def alternating(h):
+        big = PipeFlow3DJax(dt=h, **kw)
+        small = PipeFlow3DJax(dt=0.5 * h, **kw)
+        state = state0
+        for _ in range(int(round(horizon / (2.0 * h)))):
+            state = small.step(small.step(big.step(state)))
+        return float(jnp.max(jnp.abs(state.u - reference)))
+
+    errors = [alternating(h) for h in (0.06, 0.03, 0.015)]
+    ratios = [errors[0] / errors[1], errors[1] / errors[2]]
+    assert all(3.2 < r < 4.8 for r in ratios), (errors, ratios)
+
+
+def test_self_conjugate_mode_seed_is_phase_independent() -> None:
+    solver = PipeFlow3DJax(Nr=16, Ntheta=8, Nz=8, Re=1000.0)
+    _, modes = solver.linear_eigenmodes(0, 0.0)
+    amps = []
+    for phase in (1.0, 1j, np.exp(0.7j)):
+        state = solver.state_from_mode(0, 0, phase * modes[0], 1e-3)
+        amps.append(float(jnp.max(jnp.abs(solver.to_physical(state.u)))))
+    np.testing.assert_allclose(amps, 2e-3, rtol=1e-12)
