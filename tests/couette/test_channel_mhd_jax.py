@@ -8,6 +8,10 @@ from numpy.polynomial import chebyshev as cheb_poly
 
 from examples.channel_mhd_jax import ChannelMHDJax
 
+# Rollout tests build full KMM + vector-potential solvers (1.3-2 GB peak RSS
+# each, ~4 GB per module); they run in the local slow tier, not hosted CI.
+heavy = pytest.mark.slow
+
 
 def _cheb(N):
     x = np.cos(np.pi * np.arange(N + 1) / N)
@@ -42,6 +46,7 @@ def _orr_sommerfeld_ts_mode(alpha: float, Re: float, N: int = 96):
     return c[k], cheb_poly.chebfit(x, v, N)
 
 
+@heavy
 def test_tollmien_schlichting_growth_rate_matches_orszag() -> None:
     """Re=1e4, alpha=1: omega_i = alpha c_i = 0.00373967 (Orszag 1971).
 
@@ -79,6 +84,7 @@ def test_tollmien_schlichting_growth_rate_matches_orszag() -> None:
     np.testing.assert_allclose(rate, 0.00373967, rtol=2e-4)
 
 
+@heavy
 @pytest.mark.parametrize("background_b", [(0.0, 0.1, 0.0), (0.0, 0.0, 0.1)])
 def test_laminar_poiseuille_is_exact_with_tangential_field(background_b) -> None:
     solver = ChannelMHDJax(
@@ -98,6 +104,7 @@ def test_laminar_poiseuille_is_exact_with_tangential_field(background_b) -> None
     np.testing.assert_allclose(float(diag["wall_shear_top"]), -2.0, rtol=1e-12)
 
 
+@heavy
 @pytest.mark.parametrize("time_integrator", ["CNAB2", "IMEXRK3"])
 def test_finite_amplitude_mhd_stays_solenoidal(time_integrator) -> None:
     solver = ChannelMHDJax(
@@ -118,6 +125,7 @@ def test_finite_amplitude_mhd_stays_solenoidal(time_integrator) -> None:
     assert float(diag["Emag"]) > 0.0
 
 
+@heavy
 def test_default_seed_is_solenoidal_before_first_step() -> None:
     solver = ChannelMHDJax(
         N=(17, 16, 16), Re=2000.0, perturbation_amplitude=0.05, magnetic_amplitude=0.01
