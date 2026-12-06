@@ -190,3 +190,22 @@ def test_self_conjugate_mode_seed_is_phase_independent() -> None:
         state = solver.state_from_mode(0, 0, phase * modes[0], 1e-3)
         amps.append(float(jnp.max(jnp.abs(solver.to_physical(state.u)))))
     np.testing.assert_allclose(amps, 2e-3, rtol=1e-12)
+
+
+def test_chunked_solve_reuses_compiled_rollout_and_set_dt_invalidates() -> None:
+    solver = PipeFlow3DJax(Nr=10, Ntheta=6, Nz=6, Re=500.0, dt=0.01)
+    state = solver.initial_state(0.05)
+    a = solver.solve(solver.solve(state, 3), 3)
+    info = solver._rollout_cache.info()
+    assert (info.misses, info.hits) == (1, 1)
+    np.testing.assert_array_equal(np.asarray(a.u), np.asarray(solver.solve(state, 6).u))
+
+    reference = PipeFlow3DJax(Nr=10, Ntheta=6, Nz=6, Re=500.0, dt=0.005)
+    solver.set_dt(0.005)
+    assert solver._rollout_cache.info().live_entries == 0
+    np.testing.assert_allclose(
+        np.asarray(solver.solve(state, 3).u),
+        np.asarray(reference.solve(state, 3).u),
+        rtol=0,
+        atol=1e-15,
+    )

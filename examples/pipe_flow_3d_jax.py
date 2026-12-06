@@ -50,7 +50,7 @@ import numpy as np
 from jax import Array
 
 import jaxfun  # noqa: F401  (applies the package float64 default)
-from jaxfun.integrators.cnab2 import variable_ab2_extrapolate
+from jaxfun.integrators.cnab2 import ScanRolloutCache, variable_ab2_extrapolate
 
 os.environ.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
 
@@ -287,6 +287,9 @@ class PipeFlow3DJax:
 
         self._build_time_operators()
         self._step_jit = jax.jit(self._step)
+        # Compiled scan rollouts keyed by step count; reused across chunked
+        # solve() calls and dropped when set_dt() rebuilds the operators.
+        self._rollout_cache = ScanRolloutCache(self._step)
 
     # ------------------------------------------------------------- operators
     def _mode_linear_operator(self, m: int, k: float) -> np.ndarray:
@@ -376,6 +379,7 @@ class PipeFlow3DJax:
         self.dt = float(dt)
         self._build_time_operators()
         self._step_jit = jax.jit(self._step)
+        self._rollout_cache.rebind(self._step)
 
     # ------------------------------------------------------- spectral tools
     def _dr(self, fhat: Array, vector: bool) -> Array:
@@ -466,13 +470,8 @@ class PipeFlow3DJax:
         return self._step_jit(state)
 
     def solve(self, state: PipeState, steps: int) -> PipeState:
-        def body(carry, _):
-            return self._step(carry), None
-
-        rollout = jax.jit(
-            lambda s: jax.lax.scan(jax.checkpoint(body), s, None, length=int(steps))[0]
-        )
-        return rollout(state)
+        """Advance ``steps`` CNAB2 steps (remat'd ``lax.scan``, cached per length)."""
+        return self._rollout_cache(state, int(steps))
 
     # ---------------------------------------------------------- initialise
     def project(self, uhat: Array) -> PipeState:
