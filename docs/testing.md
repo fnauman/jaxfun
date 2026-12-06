@@ -54,12 +54,13 @@ Use `gpu` for tests that require a GPU backend.
 Use `serial` for tests that must not run under pytest-xdist. Run serial tests
 with `-n0` unless the test has its own serialization mechanism.
 
-## CI Tiers
+## CI Policy
 
-Pull requests and branch pushes run fast default tests, fast x64 tests, and the
-smoke suite.
+Pull requests and pushes to `main` run only the default fast test selection.
+This selection excludes slow, integration, example, PINN, SPMD, and GPU tests.
+There is no scheduled test workflow.
 
-Pushes to `main`, manual workflow runs, and the nightly schedule also run
-integration, slow, example, PINN, SPMD, and SPMD x64 jobs. The jobs are split
-so failures point at the relevant test tier and slow tests are not duplicated
-across unrelated jobs.
+Run the specialized suites locally with the commands above when working on the
+corresponding subsystem. In particular, SPMD means single program, multiple
+data: the same JAX program runs across multiple devices, so those tests need
+multiple configured JAX devices.
