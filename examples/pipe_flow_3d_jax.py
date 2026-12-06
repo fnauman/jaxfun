@@ -179,6 +179,24 @@ def vector_parity(m: int) -> int:
     return -scalar_parity(m)
 
 
+def _host_lu_factor(blocks: np.ndarray) -> tuple[Array, Array]:
+    """Batched LU of constant mode blocks, factored once on the host.
+
+    Same ``(lu, piv)`` convention as ``jax.scipy.linalg.lu_factor``.  Factoring
+    with ``jax.vmap(lu_factor)`` on CPU runs every block as a parallel XLA task
+    that each calls multithreaded OpenBLAS; above OpenBLAS's threading cutoff
+    (~100) the oversubscription is pathological (16 blocks of 127: ~5 s wall,
+    >100 CPU-seconds, threads spinning afterwards).  The blocks depend only on
+    constants, so nothing is lost for autodiff of the rollout.
+    """
+    import scipy.linalg
+
+    factors = [scipy.linalg.lu_factor(block, check_finite=False) for block in blocks]
+    lu = np.stack([f[0] for f in factors])
+    piv = np.stack([f[1] for f in factors]).astype(np.int32)
+    return jnp.asarray(lu), jnp.asarray(piv)
+
+
 # --------------------------------------------------------------------------- #
 # State
 # --------------------------------------------------------------------------- #
@@ -346,8 +364,8 @@ class PipeFlow3DJax:
                 A_proj[i, j] = self._mode_block(int(m), float(k), 1.0, 0.0)
         self.L_modes = jnp.asarray(L)
         flat = (nt * nz, 4 * n - 1, 4 * n - 1)
-        self.cn_lu = jax.vmap(jsp_linalg.lu_factor)(jnp.asarray(A_cn.reshape(flat)))
-        self.proj_lu = jax.vmap(jsp_linalg.lu_factor)(jnp.asarray(A_proj.reshape(flat)))
+        self.cn_lu = _host_lu_factor(A_cn.reshape(flat))
+        self.proj_lu = _host_lu_factor(A_proj.reshape(flat))
         rhs_mask = np.ones((nt, nz, 3, n))
         rhs_mask[..., -1] = 0.0  # wall rows
         zero_mode = (self.m == 0)[:, None] & (self.k == 0.0)[None, :]
